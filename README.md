@@ -31,7 +31,7 @@ $DSH_HOME/agents-md-presets/
 
 ## 安装
 
-插件发布在 npm：`@killmemory8/dsh-agents-md-presets`，源码在 GitHub：`salvare013/dsh-agents-md-presets`。数据统一放在 `$DSH_HOME/agents-md-presets/`，布局见上文「数据布局」。
+插件发布在 npm：`@killmemory8/dsh-agents-md-presets`，源码在 GitHub：`salvare013/dsh-agents-md-presets`。需要 DSH `>=0.3.0-rc.4`（HTTP 路由使用宿主的 `WebRoute.auth` 鉴权）。数据统一放在 `$DSH_HOME/agents-md-presets/`，布局见上文「数据布局」。
 
 ```powershell
 # 从 npm 安装（推荐）
@@ -41,14 +41,14 @@ dsh plugin --profile <name> add @killmemory8/dsh-agents-md-presets
 dsh plugin --profile <name> add https://github.com/salvare013/dsh-agents-md-presets.git
 
 # 锁到某个版本
-dsh plugin --profile <name> add "github:salvare013/dsh-agents-md-presets#v1.0.1"
+dsh plugin --profile <name> add "github:salvare013/dsh-agents-md-presets#v1.0.3"
 ```
 
 `--profile` 必填。自建 profile 没有 web 载体时，先从内置 web 配置派生：
 
 ```powershell
 dsh --profile myweb --from-default-profile web --dump-config
-dsh plugin --profile myweb add "github:salvare013/dsh-agents-md-presets#v1.0.1"
+dsh plugin --profile myweb add "github:salvare013/dsh-agents-md-presets#v1.0.3"
 dsh --profile myweb --port 39123 --no-open
 ```
 
@@ -56,7 +56,7 @@ dsh --profile myweb --port 39123 --no-open
 
 ## HTTP 接口
 
-同源 `POST`，响应 `{ ok, value }` 或 `{ ok: false, error: { code, message } }`。所有路由复用内置网关的浏览器身份检查：不可信来源 `403`，可信但未认证 `401`；浏览器打开过带 token 的实例地址后，同源 fetch 自动带 cookie。
+同源 `POST`，响应 `{ ok, value }` 或 `{ ok: false, error: { code, message } }`。所有路由注册到宿主的 `webServer` 并显式声明 `auth: "required"`，由宿主统一执行 Host/Origin 信任围栏和登录凭据检查：不可信来源 `403`，可信但未认证 `401`，均由宿主在进入插件 handler 前返回纯文本 `forbidden` / `unauthorized`。浏览器打开过带 token 的实例地址后，同源 fetch 自动带 cookie。
 
 | 路径 | 作用 |
 | --- | --- |
@@ -73,7 +73,7 @@ dsh --profile myweb --port 39123 --no-open
 
 工作区解析顺序：显式 `workspacePath` → `sessions.get(sessionId).header.cwd` → `sessionPersistence.stat(sessionId)`（不在内存里的老会话）→ `workingDirectory`。
 
-未注册的 `/api/*` 会先被宿主网关拦成 `401`（纯文本），所以调试时 401 不一定来自本插件；本插件的未认证响应是 `unauthorized`，方法不对是 `405`。
+未注册的 `/api/*` 也会被宿主拦成 `401` 或 `404`，所以调试时 401 不来自本插件；插件 handler 只处理方法、JSON 包络和业务错误，方法不对是 `405`。
 
 ## 开发
 
