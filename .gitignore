@@ -7,3 +7,6 @@ node_modules/
 *.tmp
 .DS_Store
 Thumbs.db
+
+# 仅保存在本地的协作规则，由用户自行维护，不纳入版本控制
+/AGENTS.md
