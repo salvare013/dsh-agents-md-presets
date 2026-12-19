@@ -351,3 +351,52 @@ test("state 对老会话也能返回工作区与 current", async () => {
   assert.equal(body.value.workspace.path, path.resolve(workspace));
   assert.equal(body.value.current.exists, true);
 });
+
+test("state 每次自动对齐外部编辑的预设正文，两个界面无需预先手动刷新", async () => {
+  const preset = (await call("preset/create", { name: "auto-state", content: "# v1\n" })).json.value.preset;
+  const targetDir = path.join(path.dirname(root), "auto-state-workspace");
+  await fs.mkdir(targetDir, { recursive: true });
+  try {
+    await fs.writeFile(path.join(targetDir, "AGENTS.md"), "# v1\n");
+    const applied = await call("apply", { workspacePath: targetDir, presetId: preset.id });
+    assert.equal(applied.json.value.current.source, "preset");
+
+    const edited = "# v2 外部编辑器保存\n更长\n";
+    await fs.writeFile(path.join(root, "presets", `${preset.id}.md`), edited);
+
+    // 不调用 preset/sync：state 自己对齐索引，避免设置页与还没有轮询过的会话面板各看各的。
+    const fresh = await call("state", { workspacePath: targetDir });
+    assert.equal(fresh.status, 200);
+    const listed = fresh.json.value.presets.find((item) => item.id === preset.id);
+    assert.equal(listed.bytes, Buffer.byteLength(edited));
+    assert.equal(fresh.json.value.current.source, "custom");
+    assert.equal(fresh.json.value.current.name, `${preset.name}（会话内修改）`);
+    // 读状态只对齐预设索引，不会偷偷改写工作区里已经应用的旧正文。
+    assert.equal(await fs.readFile(path.join(targetDir, "AGENTS.md"), "utf8"), "# v1\n");
+  } finally {
+    await fs.rm(targetDir, { recursive: true, force: true });
+    await call("preset/delete", { id: preset.id });
+  }
+});
+
+test("apply 先对齐外部编辑再判定归属，不把刚写入的新版预设误标成会话内修改", async () => {
+  const preset = (await call("preset/create", { name: "auto-apply", content: "# v1\n" })).json.value.preset;
+  const targetDir = path.join(path.dirname(root), "auto-apply-workspace");
+  await fs.mkdir(targetDir, { recursive: true });
+  try {
+    const edited = "# v2 保存后的新版\n内容更长\n";
+    await fs.writeFile(path.join(root, "presets", `${preset.id}.md`), edited);
+
+    const applied = await call("apply", { workspacePath: targetDir, presetId: preset.id });
+    assert.equal(applied.status, 200);
+    assert.equal(applied.json.value.unchanged, false);
+    assert.equal(applied.json.value.preset.bytes, Buffer.byteLength(edited));
+    assert.equal(applied.json.value.current.source, "preset");
+    assert.equal(applied.json.value.current.presetId, preset.id);
+    assert.equal(applied.json.value.current.name, preset.name);
+    assert.equal(await fs.readFile(path.join(targetDir, "AGENTS.md"), "utf8"), edited);
+  } finally {
+    await fs.rm(targetDir, { recursive: true, force: true });
+    await call("preset/delete", { id: preset.id });
+  }
+});

@@ -4,12 +4,14 @@
 
 ## 功能
 
-- **设置 → AGENTS.md 预设**：新建、重命名、删除预设。正文用本机编辑器打开修改，保存后点「刷新」重新读取。
+- **设置 → AGENTS.md 预设**：新建、重命名、删除预设。正文用本机编辑器打开修改，保存后自动重新读取。
 - **会话输入框上方**：选一个预设点「应用」，写进该会话工作区的 `AGENTS.md`（没有这个文件就创建）。
 - **「当前：…」**：查看当前生效的内容来源与大小，在右侧栏预览正文，或用编辑器打开；也能把当前内容存成新预设。
 - 当前文件不是该预设原文（工作区自带或已被改过）时，应用前先确认覆盖。
 
 预设正文上限 64 KiB，名称不可重复。设置与会话面板都不提供内嵌编辑框，正文统一在外部编辑器里改。
+
+外部编辑器保存预设正文后，设置页与会话预设条在窗口重获焦点或切回可见时立即重读，页面可见时还会每 5 秒静默对齐；「刷新」保留为强制重试入口。自动对齐只更新预设索引与界面，不会自动把新版正文写进工作区 `AGENTS.md`：已经应用的旧正文会显示为「预设名（会话内修改）」，需要再点「应用」才会覆盖。
 
 ## 覆盖与备份
 
@@ -41,14 +43,14 @@ dsh plugin --profile <name> add @killmemory8/dsh-agents-md-presets
 dsh plugin --profile <name> add https://github.com/salvare013/dsh-agents-md-presets.git
 
 # 锁到某个版本
-dsh plugin --profile <name> add "github:salvare013/dsh-agents-md-presets#v1.0.3"
+dsh plugin --profile <name> add "github:salvare013/dsh-agents-md-presets#v1.0.4"
 ```
 
 `--profile` 必填。自建 profile 没有 web 载体时，先从内置 web 配置派生：
 
 ```powershell
 dsh --profile myweb --from-default-profile web --dump-config
-dsh plugin --profile myweb add "github:salvare013/dsh-agents-md-presets#v1.0.3"
+dsh plugin --profile myweb add "github:salvare013/dsh-agents-md-presets#v1.0.4"
 dsh --profile myweb --port 39123 --no-open
 ```
 
@@ -60,25 +62,25 @@ dsh --profile myweb --port 39123 --no-open
 
 | 路径 | 作用 |
 | --- | --- |
-| `/api/dsh-agents-md-presets/state` | 预设清单 + 工作区当前状态（`workspacePath` 或 `sessionId`） |
+| `/api/dsh-agents-md-presets/state` | 先按磁盘正文对齐预设索引，再返回预设清单 + 工作区当前状态（`workspacePath` 或 `sessionId`） |
 | `/api/dsh-agents-md-presets/preset/read` | 读取预设正文 |
 | `/api/dsh-agents-md-presets/preset/create` | 新建 |
 | `/api/dsh-agents-md-presets/preset/update` | 修改名称/说明/正文 |
 | `/api/dsh-agents-md-presets/preset/delete` | 删除 |
-| `/api/dsh-agents-md-presets/preset/sync` | 按磁盘文件重算索引 |
+| `/api/dsh-agents-md-presets/preset/sync` | 显式按磁盘文件重算索引（`state` / `apply` 已自动对齐，保留作兼容入口） |
 | `/api/dsh-agents-md-presets/preset/open` | 用本机编辑器打开预设文件 |
 | `/api/dsh-agents-md-presets/apply` | 应用到工作区 |
 | `/api/dsh-agents-md-presets/workspace/read` | 读取工作区当前 `AGENTS.md` |
 | `/api/dsh-agents-md-presets/workspace/open` | 用本机编辑器打开工作区 `AGENTS.md` |
 
-工作区解析顺序：显式 `workspacePath` → `sessions.get(sessionId).header.cwd` → `sessionPersistence.stat(sessionId)`（不在内存里的老会话）→ `workingDirectory`。
+`apply` 在判定归属和写文件前也会先对齐索引，所以刚在外部编辑器保存的新版预设应用后不会被误标成「会话内修改」。工作区解析顺序：显式 `workspacePath` → `sessions.get(sessionId).header.cwd` → `sessionPersistence.stat(sessionId)`（不在内存里的老会话）→ `workingDirectory`。
 
 未注册的 `/api/*` 也会被宿主拦成 `401` 或 `404`，所以调试时 401 不来自本插件；插件 handler 只处理方法、JSON 包络和业务错误，方法不对是 `405`。
 
 ## 开发
 
 ```powershell
-npm test          # store / workspace / editor / host / integration / client 六组，纯 Node，无需浏览器（58 个用例）
+npm test          # store / workspace / editor / host / integration / client 六组，纯 Node，无需浏览器（62 个用例）
 npm run check     # 语法检查
 ```
 
@@ -97,6 +99,7 @@ DSH 沙箱里 `node --test` 会因管道 spawn 报 `EPERM`，测试用 `node <fi
 ## 健壮性
 
 - 索引读改写全局串行，同一工作区的写入也串行，并发请求不会互相覆盖。
+- `state` 与 `apply` 读取前自动对照磁盘正文刷新索引的 sha1 / 字节数 / missing；外部保存不会让设置页、会话面板和应用结果各说各话。
 - 索引损坏或含畸形条目时先备份成 `presets.json.corrupt-*` / `.dropped-*` 再继续，不静默丢数据；连备份都失败就停写报错。
 - 覆盖前先写备份，备份失败就不动用户文件；数据目录不可用报 `root-unavailable`。
 - 常见错误归一成 400 级：`workspace-unresolved`、`preset-too-large`、`preset-not-found`、`name-taken`。
