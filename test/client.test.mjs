@@ -377,3 +377,397 @@ test("会话预设条在未展开预览面板时也常驻自动刷新，不再�
   assert.match(source, /useAutoRefresh\(loadState, Boolean\(sessionId\)\)/);
   assert.doesNotMatch(source, /if \(!sessionId \|\| !panel\) return undefined/);
 });
+
+// ------------------------------------------------------------------ 存为全局预设：同名覆盖确认
+
+const API_PREFIX = "/api/dsh-agents-md-presets/";
+
+function findNode(tree, predicate) {
+  if (!tree || typeof tree !== "object") return null;
+  if (Array.isArray(tree)) {
+    for (const child of tree) {
+      const found = findNode(child, predicate);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (predicate(tree)) return tree;
+  return findNode(tree.children, predicate);
+}
+
+function findButton(tree, label) {
+  const matches =
+    typeof label === "function"
+      ? label
+      : typeof label === "string"
+        ? (text) => text === label
+        : (text) => label.test(text);
+  const node = findNode(tree, (item) => item.type === "button" && matches(textOf(item.children).trim()));
+  assert.ok(node, `找不到按钮：${String(label)}`);
+  return node;
+}
+
+function findDialog(tree) {
+  return findNode(tree, (item) => item.props?.role === "dialog");
+}
+
+function noticeProps(tree) {
+  const node = findNode(tree, (item) => typeof item.type === "function" && item.type.name === "Notice");
+  assert.ok(node, "应当渲染 Notice");
+  return node.props;
+}
+
+/**
+ * 挂载真实 SessionPresetBar 组件，用假 fetch 记录每个请求。
+ * handler(name, body) 返回 { value }，或用 { status, body } 返回业务错误包络。
+ */
+function mountDock(handler) {
+  let definition = null;
+  const windowEvents = createEvents();
+  const documentEvents = createEvents();
+  const timers = new Map();
+  let nextTimer = 1;
+  const requests = [];
+  const windowObject = {
+    __ModuleLoader__: {
+      load(value) {
+        definition = value;
+      },
+    },
+    addEventListener: windowEvents.addEventListener,
+    removeEventListener: windowEvents.removeEventListener,
+    setInterval(fn, ms) {
+      const id = nextTimer++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearInterval(id) {
+      timers.delete(id);
+    },
+    requestAnimationFrame() {
+      return nextTimer++;
+    },
+    cancelAnimationFrame() {},
+  };
+  const documentObject = {
+    visibilityState: "visible",
+    addEventListener: documentEvents.addEventListener,
+    removeEventListener: documentEvents.removeEventListener,
+  };
+  const sandbox = {
+    window: windowObject,
+    document: documentObject,
+    console,
+    TextEncoder,
+    fetch: async (url, init = {}) => {
+      const text = String(url);
+      assert.ok(text.startsWith(API_PREFIX), `unexpected request: ${text}`);
+      const name = text.slice(API_PREFIX.length);
+      const body = init.body ? JSON.parse(init.body) : {};
+      requests.push({ name, body });
+      const result = await handler(name, body);
+      return {
+        status: result.status ?? 200,
+        async json() {
+          return result.body ?? { ok: true, value: result.value };
+        },
+      };
+    },
+  };
+  vm.runInNewContext(source, sandbox, { filename: "lib/client.js" });
+  assert.ok(definition);
+  const runtime = createHookRuntime();
+  const exported = definition.factory((name) => {
+    if (name === "react") return runtime.react;
+    throw new Error(`unexpected require: ${name}`);
+  });
+  const registrations = [];
+  exported.apply({
+    slots: {
+      inject(key, callback) {
+        callback();
+      },
+      register(options, component) {
+        registrations.push({ options, component });
+        return () => {};
+      },
+    },
+  });
+  const dock = registrations.find((item) => item.options.name === "conversation.input.dock");
+  assert.ok(dock, "应注册会话预设条");
+  const element = dock.component({ sessionId: "session-1", ctx: {} });
+  const instance = runtime.mount(element.type, element.props);
+  return { instance, runtime, windowEvents, documentEvents, timers, requests };
+}
+
+function presetFixture(overrides = {}) {
+  return {
+    id: "preset-review",
+    name: "Code Review",
+    description: "原有说明",
+    file: "preset-review.md",
+    createdAt: "2026-12-19T00:00:00.000Z",
+    updatedAt: "2026-12-19T00:00:00.000Z",
+    bytes: 12,
+    sha1: "a".repeat(40),
+    ...overrides,
+  };
+}
+
+function stateFixture(presets, current) {
+  return {
+    presets,
+    limits: { maxBytes: 65536, maxName: 80, maxDescription: 500 },
+    root: "data",
+    workspace: { path: "D:\\work" },
+    current,
+  };
+}
+
+async function clickButton(tree, label) {
+  const button = findButton(tree, label);
+  assert.notEqual(button.props.disabled, true, `按钮不应被禁用：${String(label)}`);
+  button.props.onClick({ target: button, currentTarget: button });
+  await settle();
+}
+
+test("存为全局预设同名：先确认，取消不覆盖，确认后更新原预设而不是新建", async () => {
+  const workspaceContent = "# 工作区新版规则\n第二条\n";
+  let preset = presetFixture();
+  let current = {
+    exists: true,
+    bytes: Buffer.byteLength(workspaceContent),
+    source: "custom",
+    name: "code review（会话内修改）",
+    presetId: null,
+    description: "原有说明",
+  };
+  const creates = [];
+  const updates = [];
+  const { instance, runtime, requests } = mountDock((name, body) => {
+    if (name === "state") return { value: stateFixture([{ ...preset }], current) };
+    if (name === "workspace/read") return { value: { exists: true, content: workspaceContent } };
+    if (name === "preset/update") {
+      updates.push(body);
+      preset = {
+        ...preset,
+        description: body.description,
+        bytes: Buffer.byteLength(body.content),
+        sha1: "b".repeat(40),
+        updatedAt: "2026-12-22T12:00:00.000Z",
+      };
+      current = {
+        exists: true,
+        bytes: preset.bytes,
+        source: "preset",
+        name: preset.name,
+        presetId: preset.id,
+        description: preset.description,
+      };
+      return { value: { preset: { ...preset } } };
+    }
+    if (name === "preset/create") creates.push(body);
+    throw new Error(`unexpected request: ${name}`);
+  });
+  await settle();
+
+  await clickButton(instance.tree, (text) => text.includes("预览 / 编辑"));
+  await clickButton(instance.tree, "存为全局预设");
+  const nameInput = () =>
+    findNode(instance.tree, (item) => item.type === "input" && item.props.placeholder === "例如：代码审查");
+  const descInput = () =>
+    findNode(instance.tree, (item) => item.type === "input" && item.props.placeholder === "可选说明，只写进全局预设");
+  assert.equal(nameInput().props.value, "code review", "应从会话内修改的名称还原预设名");
+  assert.equal(descInput().props.value, "原有说明", "同名路径应先带入该预设原说明，避免无意清空");
+  assert.match(textOf(instance.tree), /同名全局预设「Code Review」已存在，保存时会先确认是否覆盖/);
+
+  // 大小写和首尾空白不同仍属于同名；此时还没有发生任何写入。
+  nameInput().props.onChange({ target: { value: "  code review  " } });
+  await settle();
+  descInput().props.onChange({ target: { value: "更新后的说明" } });
+  await settle();
+  await clickButton(instance.tree, "保存为预设");
+  let dialog = findDialog(instance.tree);
+  assert.ok(dialog, "同名保存必须弹出确认框");
+  assert.match(textOf(dialog), /覆盖全局预设「Code Review」？/);
+  assert.match(textOf(dialog), /工作区当前 AGENTS\.md 覆盖/);
+  assert.match(textOf(dialog), /说明留空会清空原说明/);
+  assert.equal(dialog.props["aria-modal"], "true");
+  assert.equal(creates.length, 0);
+  assert.equal(updates.length, 0);
+  const beforeCancelWrites = requests.filter((item) => item.name === "workspace/read" || item.name.startsWith("preset/"));
+  assert.equal(beforeCancelWrites.length, 0, "确认前连工作区内容都不应读取写入");
+
+  await clickButton(dialog, "取消");
+  assert.equal(findDialog(instance.tree), null, "取消后确认框应关闭");
+  assert.equal(updates.length, 0, "取消不得覆盖");
+  assert.equal(creates.length, 0, "同名也不得绕过确认去新建");
+  assert.equal(nameInput().props.value, "  code review  ", "取消后保留表单，方便改名或再次保存");
+  assert.equal(descInput().props.value, "更新后的说明");
+
+  // 再点保存仍会确认；只有点确认才更新同一个全局预设。
+  await clickButton(instance.tree, "保存为预设");
+  dialog = findDialog(instance.tree);
+  assert.ok(dialog);
+  await clickButton(dialog, "确认覆盖");
+  assert.equal(findDialog(instance.tree), null);
+  assert.equal(creates.length, 0, "覆盖同名预设不应新建第二个预设");
+  assert.equal(updates.length, 1);
+  assert.deepEqual(updates[0], {
+    id: "preset-review",
+    description: "更新后的说明",
+    content: workspaceContent,
+  });
+  assert.equal(preset.id, "preset-review", "覆盖复用原预设 id");
+  assert.equal(preset.name, "Code Review", "覆盖保留原预设的规范名称，不被大小写输入改写");
+  const select = findNode(instance.tree, (item) => item.type === "select");
+  assert.equal(select.props.value, "preset-review", "完成后下拉切到被覆盖的预设");
+  const notice = noticeProps(instance.tree);
+  assert.equal(notice.error, "");
+  assert.equal(notice.notice, "已覆盖全局预设「Code Review」");
+  assert.match(textOf(instance.tree), /当前：Code Review/);
+  assert.equal(nameInput(), null, "完成后回到预览面板");
+
+  runtime.unmount(instance);
+});
+
+test("存为全局预设不同名：不弹覆盖框，仍走新建", async () => {
+  const workspaceContent = "# 全新规则\n";
+  let preset = presetFixture();
+  let current = {
+    exists: true,
+    bytes: Buffer.byteLength(workspaceContent),
+    source: "custom",
+    name: "发布检查（会话内修改）",
+    presetId: null,
+    description: "工作区自己的说明",
+  };
+  const creates = [];
+  const updates = [];
+  const { instance, runtime } = mountDock((name, body) => {
+    if (name === "state") return { value: stateFixture([{ ...preset }], current) };
+    if (name === "workspace/read") return { value: { exists: true, content: workspaceContent } };
+    if (name === "preset/create") {
+      creates.push(body);
+      const created = presetFixture({
+        id: "preset-release",
+        name: body.name.trim(),
+        description: body.description.trim(),
+        file: "preset-release.md",
+        bytes: Buffer.byteLength(body.content),
+        sha1: "c".repeat(40),
+      });
+      preset = created;
+      return { value: { preset: { ...created } } };
+    }
+    if (name === "preset/update") updates.push(body);
+    throw new Error(`unexpected request: ${name}`);
+  });
+  await settle();
+  await clickButton(instance.tree, (text) => text.includes("预览 / 编辑"));
+  await clickButton(instance.tree, "存为全局预设");
+  const descInput = findNode(
+    instance.tree,
+    (item) => item.type === "input" && item.props.placeholder === "可选说明，只写进全局预设",
+  );
+  assert.equal(descInput.props.value, "", "没有同名预设时不带入当前内容自己的说明");
+  descInput.props.onChange({ target: { value: "新版说明" } });
+  await settle();
+  await clickButton(instance.tree, "保存为预设");
+
+  assert.equal(findDialog(instance.tree), null, "不同名不应弹覆盖确认");
+  assert.equal(updates.length, 0);
+  assert.equal(creates.length, 1);
+  assert.deepEqual(creates[0], {
+    name: "发布检查",
+    description: "新版说明",
+    content: workspaceContent,
+  });
+  const select = findNode(instance.tree, (item) => item.type === "select");
+  assert.equal(select.props.value, "preset-release");
+  assert.equal(noticeProps(instance.tree).error, "");
+  assert.equal(noticeProps(instance.tree).notice, "已存为全局预设「发布检查」");
+
+  runtime.unmount(instance);
+});
+
+test("保存前预检漏掉同名、创建返回 409：重读清单并弹确认，确认前不更新", async () => {
+  const workspaceContent = "# 竞态下的新版规则\n";
+  let visible = false;
+  let racedPreset = presetFixture({
+    id: "preset-raced",
+    name: "并发新增",
+    description: "并发时的原说明",
+    file: "preset-raced.md",
+    bytes: 18,
+  });
+  const current = {
+    exists: true,
+    bytes: Buffer.byteLength(workspaceContent),
+    source: "custom",
+    name: "手写草稿（会话内修改）",
+    presetId: null,
+    description: "",
+  };
+  const creates = [];
+  const updates = [];
+  const { instance, runtime } = mountDock((name, body) => {
+    if (name === "state") return { value: stateFixture(visible ? [{ ...racedPreset }] : [], current) };
+    if (name === "workspace/read") return { value: { exists: true, content: workspaceContent } };
+    if (name === "preset/create") {
+      creates.push(body);
+      // 另一个窗口在预检之后、创建落盘之前创建了同名预设。
+      visible = true;
+      return {
+        status: 409,
+        body: { ok: false, error: { code: "name-taken", message: "已存在同名预设：并发新增" } },
+      };
+    }
+    if (name === "preset/update") {
+      updates.push(body);
+      racedPreset = {
+        ...racedPreset,
+        description: body.description,
+        bytes: Buffer.byteLength(body.content),
+        sha1: "d".repeat(40),
+      };
+      return { value: { preset: { ...racedPreset } } };
+    }
+    throw new Error(`unexpected request: ${name}`);
+  });
+  await settle();
+  await clickButton(instance.tree, (text) => text.includes("预览 / 编辑"));
+  await clickButton(instance.tree, "存为全局预设");
+  const nameInput = findNode(
+    instance.tree,
+    (item) => item.type === "input" && item.props.placeholder === "例如：代码审查",
+  );
+  const descInput = findNode(
+    instance.tree,
+    (item) => item.type === "input" && item.props.placeholder === "可选说明，只写进全局预设",
+  );
+  nameInput.props.onChange({ target: { value: "并发新增" } });
+  await settle();
+  descInput.props.onChange({ target: { value: "覆盖后的说明" } });
+  await settle();
+  await clickButton(instance.tree, "保存为预设");
+
+  assert.equal(creates.length, 1, "首次仍按正常新建尝试，由服务端返回同名冲突");
+  assert.equal(updates.length, 0, "409 后不得直接覆盖");
+  const dialog = findDialog(instance.tree);
+  assert.ok(dialog, "捕获同名冲突后也必须弹确认框");
+  assert.match(textOf(dialog), /覆盖全局预设「并发新增」？/);
+  assert.equal(noticeProps(instance.tree).error, "", "同名冲突交给确认流程，不留在界面报错");
+  assert.equal(noticeProps(instance.tree).notice, "");
+
+  await clickButton(dialog, "确认覆盖");
+  assert.equal(updates.length, 1);
+  assert.deepEqual(updates[0], {
+    id: "preset-raced",
+    description: "覆盖后的说明",
+    content: workspaceContent,
+  });
+  assert.equal(noticeProps(instance.tree).error, "");
+  assert.equal(noticeProps(instance.tree).notice, "已覆盖全局预设「并发新增」");
+  runtime.unmount(instance);
+});

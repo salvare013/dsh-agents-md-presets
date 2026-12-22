@@ -6,8 +6,9 @@
 
 - **设置 → AGENTS.md 预设**：新建、重命名、删除预设。正文用本机编辑器打开修改，保存后自动重新读取。
 - **会话输入框上方**：选一个预设点「应用」，写进该会话工作区的 `AGENTS.md`（没有这个文件就创建）。
-- **「当前：…」**：查看当前生效的内容来源与大小，在右侧栏预览正文，或用编辑器打开；也能把当前内容存成新预设。
+- **「当前：…」**：查看当前生效的内容来源与大小，在右侧栏预览正文，或用编辑器打开；也能把工作区当前内容存成全局预设。
 - 当前文件不是该预设原文（工作区自带或已被改过）时，应用前先确认覆盖。
+- 存为全局预设时，如果名称与已有全局预设相同（忽略大小写和首尾空白），会先弹出覆盖确认框；取消不改动已有预设。
 
 预设正文上限 64 KiB，名称不可重复。设置与会话面板都不提供内嵌编辑框，正文统一在外部编辑器里改。
 
@@ -17,6 +18,7 @@
 
 - 应用即改写 `<工作区>/AGENTS.md`；同一工作区只有一份该文件，后应用的预设覆盖前一个。
 - 覆盖前会把原文留一份到 `backup/<workspaceKey>.md`，**只保留最近一份**，界面里没有历史与回滚。
+- 存为全局预设时，同名会复用原预设（保留原 id 与名称写法）；确认覆盖后更新它的正文与说明，不新增预设。**全局预设正文没有版本备份，覆盖后无法在界面内恢复**；说明留空会清空原说明。
 - 内置的 `agent-instructions` 会发现文件变化并更新正在跑的会话；用户级 `$DSH_HOME/AGENTS.md` 和子目录里的 `AGENTS.md` 不归本插件管。
 
 ## 数据布局
@@ -43,14 +45,14 @@ dsh plugin --profile <name> add @killmemory8/dsh-agents-md-presets
 dsh plugin --profile <name> add https://github.com/salvare013/dsh-agents-md-presets.git
 
 # 锁到某个版本
-dsh plugin --profile <name> add "github:salvare013/dsh-agents-md-presets#v1.0.4"
+dsh plugin --profile <name> add "github:salvare013/dsh-agents-md-presets#v1.0.5"
 ```
 
 `--profile` 必填。自建 profile 没有 web 载体时，先从内置 web 配置派生：
 
 ```powershell
 dsh --profile myweb --from-default-profile web --dump-config
-dsh plugin --profile myweb add "github:salvare013/dsh-agents-md-presets#v1.0.4"
+dsh plugin --profile myweb add "github:salvare013/dsh-agents-md-presets#v1.0.5"
 dsh --profile myweb --port 39123 --no-open
 ```
 
@@ -80,7 +82,7 @@ dsh --profile myweb --port 39123 --no-open
 ## 开发
 
 ```powershell
-npm test          # store / workspace / editor / host / integration / client 六组，纯 Node，无需浏览器（62 个用例）
+npm test          # store / workspace / editor / host / integration / client 六组，纯 Node，无需浏览器（65 个用例）
 npm run check     # 语法检查
 ```
 
@@ -90,6 +92,7 @@ DSH 沙箱里 `node --test` 会因管道 spawn 报 `EPERM`，测试用 `node <fi
 
 - 正文只能在外部编辑器里改（前端没有可用的内嵌编辑框）。
 - 覆盖前的原文只留最近一份，没有多版本历史；需要多个版本就把内容另存为预设。
+- 同名覆盖全局预设前会弹窗确认，但没有撤销或多版本历史；不想覆盖时请改个名字另存为新预设。
 - 不带工作区的会话无法应用；工作区还没有 `AGENTS.md` 时「存为全局预设」不可用。
 - 已应用的预设被删除后文件保持不变，面板会标注「预设已删除」。
 - 会话跑完后才应用的新内容，要重新进入会话才能看到。
