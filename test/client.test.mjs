@@ -5,10 +5,11 @@ import { test } from "node:test";
 
 /**
  * 冒烟测试：用假的 ModuleLoader / react / Slots 执行 client.js，
- * 确认模块能加载、apply() 注册到两个预期 slot，且不需要真实浏览器。
+ * 确认真实模块能加载、apply() 注册到预期 slot，且不需要真实浏览器。
  */
 
 const source = fs.readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+const nativeMarkdown = (props) => ({ type: "DSHNativeMarkdown", props, children: [] });
 
 const fakeReact = {
   createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
@@ -41,6 +42,7 @@ function boot() {
 
   const moduleExports = definition.factory((name) => {
     if (name === "react") return fakeReact;
+    if (name === "@deepseek-ai/dsh-client-ui-primitives/client") return { MarkdownText: nativeMarkdown };
     throw new Error(`unexpected require: ${name}`);
   });
   return moduleExports;
@@ -49,15 +51,19 @@ function boot() {
 test("client 模块加载并导出 apply / inject", () => {
   const exported = boot();
   assert.equal(typeof exported.apply, "function");
-  assert.deepEqual([...exported.inject], ["slots"]);
+  assert.deepEqual([...exported.inject], ["slots", "configForms"]);
 });
 
-test("apply() 注册设置页与会话预设条", () => {  const exported = boot();
+test("apply() 在无 configForms 的轻量宿主默认注册侧栏、设置页与会话预设条", () => {
+  const exported = boot();
   const registrations = [];
   const ctx = {
     slots: {
       inject(key, callback) {
-        assert.ok(key === "settings.section" || key === "conversation.input.dock", `未知 slot: ${key}`);
+        assert.ok(
+          ["main", "sidebar.panellist", "settings.section", "conversation.input.dock"].includes(key),
+          `未知 slot: ${key}`,
+        );
         callback();
       },
       register(options, component) {
@@ -69,16 +75,29 @@ test("apply() 注册设置页与会话预设条", () => {  const exported = boot
 
   exported.apply(ctx);
 
-  assert.equal(registrations.length, 2);
+  assert.equal(registrations.length, 4);
   const settings = registrations.find((item) => item.options.name === "settings.section");
   const dock = registrations.find((item) => item.options.name === "conversation.input.dock");
+  const sidebar = registrations.find((item) => item.options.name === "sidebar.panellist");
+  const main = registrations.find((item) => item.options.name === "main");
   assert.ok(settings, "应注册 settings.section");
   assert.ok(dock, "应注册 conversation.input.dock");
+  assert.ok(sidebar, "应注册左侧主导航 sidebar.panellist");
+  assert.ok(main, "应注册同名 main 主面板");
   assert.equal(settings.options.id, "agents-md-presets");
   assert.equal(dock.options.id, "agents-md-presets.session");
+  assert.equal(sidebar.options.id, "agents-md-presets");
+  assert.equal(sidebar.options.label(), "AGENTS.md 预设");
+  assert.equal(typeof sidebar.component, "function");
+  assert.equal(main.options.key, "agents-md-presets");
   assert.equal(settings.options.label(), "AGENTS.md 预设");
   assert.equal(typeof settings.component, "function");
   assert.equal(typeof dock.component, "function");
+  const icon = sidebar.component({ size: 16, active: false });
+  assert.equal(icon.type, "svg");
+  assert.equal(icon.props.stroke, "currentColor");
+  assert.equal(icon.props["aria-hidden"], "true");
+  assert.equal(typeof main.component, "function");
 });
 
 test("会话面板不再包含历史与回滚入口", () => {
@@ -305,6 +324,7 @@ test("设置页保存预设正文后无需点刷新：回焦与可见轮询自�
   const runtime = createHookRuntime();
   const exported = definition.factory((name) => {
     if (name === "react") return runtime.react;
+    if (name === "@deepseek-ai/dsh-client-ui-primitives/client") return { MarkdownText: nativeMarkdown };
     throw new Error(`unexpected require: ${name}`);
   });
   const registrations = [];
@@ -479,6 +499,7 @@ function mountDock(handler) {
   const runtime = createHookRuntime();
   const exported = definition.factory((name) => {
     if (name === "react") return runtime.react;
+    if (name === "@deepseek-ai/dsh-client-ui-primitives/client") return { MarkdownText: nativeMarkdown };
     throw new Error(`unexpected require: ${name}`);
   });
   const registrations = [];
@@ -935,4 +956,845 @@ test("同一生效预设重复应用：不弹确认，保持原来的无需重�
   assert.equal(noticeProps(instance.tree).error, "");
   assert.equal(noticeProps(instance.tree).notice, "文件已经是这个预设的内容，无需重复写入");
   runtime.unmount(instance);
+});
+
+// ------------------------------------------------------------------ 设置页：原生 Markdown 预览
+
+function mountSettings(handler) {
+  let definition = null;
+  const windowEvents = createEvents();
+  const documentEvents = createEvents();
+  const timers = new Map();
+  const requests = [];
+  const clock = { now: 1_000_000 };
+  class FakeDate extends Date {
+    static now() {
+      return clock.now;
+    }
+  }
+  let nextTimer = 1;
+  const windowObject = {
+    __ModuleLoader__: {
+      load(value) {
+        definition = value;
+      },
+    },
+    addEventListener: windowEvents.addEventListener,
+    removeEventListener: windowEvents.removeEventListener,
+    setInterval(fn, ms) {
+      const id = nextTimer++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearInterval(id) {
+      timers.delete(id);
+    },
+  };
+  const documentObject = {
+    visibilityState: "visible",
+    addEventListener: documentEvents.addEventListener,
+    removeEventListener: documentEvents.removeEventListener,
+  };
+  const sandbox = {
+    window: windowObject,
+    document: documentObject,
+    console,
+    TextEncoder,
+    Date: FakeDate,
+    fetch: async (url, init = {}) => {
+      const text = String(url);
+      assert.ok(text.startsWith(API_PREFIX), `unexpected request: ${text}`);
+      const name = text.slice(API_PREFIX.length);
+      const body = init.body ? JSON.parse(init.body) : {};
+      requests.push({ name, body });
+      const result = await handler(name, body);
+      return {
+        status: result.status ?? 200,
+        async json() {
+          return result.body ?? { ok: true, value: result.value };
+        },
+      };
+    },
+  };
+  vm.runInNewContext(source, sandbox, { filename: "lib/client.js" });
+  assert.ok(definition);
+  const runtime = createHookRuntime();
+  const exported = definition.factory((name) => {
+    if (name === "react") return runtime.react;
+    if (name === "@deepseek-ai/dsh-client-ui-primitives/client") return { MarkdownText: nativeMarkdown };
+    throw new Error(`unexpected require: ${name}`);
+  });
+  const registrations = [];
+  exported.apply({
+    slots: {
+      inject(key, callback) {
+        callback();
+      },
+      register(options, component) {
+        registrations.push({ options, component });
+        return () => {};
+      },
+    },
+  });
+  const settings = registrations.find((item) => item.options.name === "settings.section");
+  assert.ok(settings, "应注册设置页");
+  const instance = runtime.mount(settings.component({}).type, {});
+  return { instance, runtime, requests, timers, windowEvents, documentEvents, clock };
+}
+
+function previewButtonOf(tree, presetId) {
+  return findNode(tree, (item) =>
+    item.type === "button" && item.props?.["aria-controls"] === `agents-md-preset-preview-${presetId}`);
+}
+
+function previewPanelOf(tree) {
+  return findNode(tree, (item) => item.props?.["data-preset-markdown-preview"] !== undefined);
+}
+
+test("设置页预设预览：按钮按需读取正文，用 DSH 原生 Markdown 渲染，收起不发请求", async () => {
+  const presets = [
+    presetFixture({ id: "preset-a", name: "方案甲", file: "preset-a.md" }),
+    presetFixture({ id: "preset-b", name: "方案乙", file: "preset-b.md" }),
+  ];
+  const contents = {
+    "preset-a": "# 方案甲\n\n- **先写测试**\n- 再写实现\n",
+    "preset-b": "## 方案乙\n\n```js\nconsole.log(1)\n```\n\n脚注示例[^1]\n\n[^1]: 这是脚注\n",
+  };
+  const reads = [];
+  const mounted = mountSettings((name, body) => {
+    if (name === "state") return { value: stateFixture(presets, null) };
+    if (name === "preset/read") {
+      reads.push(body);
+      return { value: { preset: presets.find((item) => item.id === body.id), content: contents[body.id] } };
+    }
+    throw new Error(`unexpected request: ${name}`);
+  });
+  await settle();
+
+  assert.deepEqual(mounted.requests.map((item) => item.name), ["state"], "列表加载只取清单，不能预读正文");
+  assert.equal(reads.length, 0);
+  const buttonA = previewButtonOf(mounted.instance.tree, "preset-a");
+  const buttonB = previewButtonOf(mounted.instance.tree, "preset-b");
+  assert.ok(buttonA && buttonB, "每个预设卡片都应有预览按钮");
+  assert.equal(textOf(buttonA.children), "预览");
+  assert.equal(buttonA.props["aria-expanded"], false);
+  assert.match(buttonA.props.title, /方案甲/);
+  assert.equal(previewPanelOf(mounted.instance.tree), null, "未点预览时不展开");
+
+  buttonA.props.onClick();
+  await settle();
+  assert.deepEqual(reads, [{ id: "preset-a" }], "只读取被预览的预设正文");
+  const openButtonA = previewButtonOf(mounted.instance.tree, "preset-a");
+  assert.equal(textOf(openButtonA.children), "收起预览");
+  assert.equal(openButtonA.props["aria-expanded"], true);
+  let panel = previewPanelOf(mounted.instance.tree);
+  assert.ok(panel, "点预览后应展开预览区域");
+  assert.equal(panel.props.role, "region");
+  assert.equal(panel.props["data-preset-markdown-preview"], "preset-a");
+  let markdown = findNode(panel, (item) => item.type === nativeMarkdown);
+  assert.ok(markdown, "应交给 DSH 原生 MarkdownText 渲染，而不是插件自写 Markdown 解析");
+  assert.equal(markdown.props.text, contents["preset-a"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(markdown.props.labels)), {
+    code: {
+      copyLabel: "复制",
+      copiedLabel: "复制成功",
+      toolbarLabels: { codeLabel: "代码块", wrapLabel: "自动换行", unwrapLabel: "取消自动换行" },
+    },
+    footnotes: "脚注",
+  });
+  const labels = markdown.props.labels;
+
+  previewButtonOf(mounted.instance.tree, "preset-b").props.onClick();
+  await settle();
+  assert.deepEqual(reads, [{ id: "preset-a" }, { id: "preset-b" }]);
+  assert.equal(textOf(previewButtonOf(mounted.instance.tree, "preset-a").children), "预览", "切到别的预设时旧的预览应收起");
+  assert.equal(previewButtonOf(mounted.instance.tree, "preset-a").props["aria-expanded"], false);
+  panel = previewPanelOf(mounted.instance.tree);
+  assert.equal(panel.props["data-preset-markdown-preview"], "preset-b");
+  markdown = findNode(panel, (item) => item.type === nativeMarkdown);
+  assert.equal(markdown.props.text, contents["preset-b"]);
+  assert.strictEqual(markdown.props.labels, labels, "labels 应引用稳定，避免原生渲染器反复丢弃缓存");
+
+  previewButtonOf(mounted.instance.tree, "preset-b").props.onClick();
+  await settle();
+  assert.equal(previewPanelOf(mounted.instance.tree), null, "再次点击应收起预览");
+  assert.equal(textOf(previewButtonOf(mounted.instance.tree, "preset-b").children), "预览");
+  assert.equal(reads.length, 2, "收起预览不应重新请求正文");
+  mounted.runtime.unmount(mounted.instance);
+});
+
+// ---------------------------------------------------------------------------
+// 插件配置页：入口展示位置（原生 SettingsFormModel / SettingsForm / SegmentedControl）
+// ---------------------------------------------------------------------------
+
+const NativeSegmentedControl = function SegmentedControl() {};
+const NativeSettingsForm = function SettingsForm() {};
+
+function createPlacementHarness({ status = "ready", placement = "both", writable = true } = {}) {
+  const listeners = new Set();
+  const writes = [];
+  const models = [];
+  let revision = 1;
+  let snapshot =
+    status === "ready"
+      ? {
+          status,
+          value: { entryPlacement: placement, root: "", maxBytes: 65536 },
+          base: { entryPlacement: placement },
+          user: { entryPlacement: placement },
+          revision,
+          writable,
+        }
+      : { status, value: undefined, base: undefined, user: undefined, revision: undefined, writable };
+
+  function emit() {
+    for (const listener of [...listeners]) listener();
+  }
+
+  const form = {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    mutate(ops) {
+      return new Promise((resolve) => writes.push({ ops, resolve }));
+    },
+  };
+
+  function setAccepted(patch) {
+    snapshot = { ...snapshot, ...patch };
+    emit();
+  }
+
+  function resolveWrite(ok) {
+    const write = writes.shift();
+    assert.ok(write, "应有一笔等待中的配置保存");
+    if (ok) {
+      assert.equal(write.ops.length, 1);
+      assert.deepEqual(JSON.parse(JSON.stringify(write.ops[0].path)), ["entryPlacement"]);
+      const value = write.ops[0].value;
+      assert.ok(["both", "sidebar", "settings"].includes(value));
+      revision += 1;
+      setAccepted({
+        value: { ...snapshot.value, entryPlacement: value },
+        base: { ...snapshot.base, entryPlacement: value },
+        user: { ...snapshot.user, entryPlacement: value },
+        revision,
+      });
+    }
+    write.resolve(ok);
+  }
+
+  function FakeSettingsFormModel(scope, specs) {
+    this.scope = scope;
+    this.specs = specs;
+    this.draft = undefined;
+    this.saving = false;
+    this.failed = false;
+    this.disposed = false;
+    this.store = null;
+    this.unsubscribe = scope.subscribe(() => {
+      if (!this.disposed) this.publish();
+    });
+    models.push(this);
+  }
+  FakeSettingsFormModel.prototype.shell = function shell() {
+    const current = this.scope.getSnapshot();
+    return {
+      available: current.status === "ready",
+      writable: current.writable,
+      dirty: this.draft !== undefined,
+      invalid: false,
+      saving: this.saving,
+      failed: this.failed,
+    };
+  };
+  FakeSettingsFormModel.prototype.field = function field(name) {
+    const current = this.scope.getSnapshot();
+    const accepted = current.value?.[name];
+    return {
+      text: this.draft !== undefined ? this.draft : accepted == null ? "" : String(accepted),
+      overridden: this.draft !== undefined,
+      invalid: false,
+    };
+  };
+  FakeSettingsFormModel.prototype.bind = function bind(project) {
+    const model = this;
+    const store = {
+      value: undefined,
+      listeners: new Set(),
+      getSnapshot() {
+        return this.value;
+      },
+      subscribe(listener) {
+        this.listeners.add(listener);
+        return () => this.listeners.delete(listener);
+      },
+    };
+    this.store = store;
+    this.publish = function publish() {
+      if (!model.store) return;
+      const next = project();
+      store.value = next;
+      for (const listener of [...store.listeners]) listener();
+    };
+    this.publish();
+    return store;
+  };
+  FakeSettingsFormModel.prototype.actions = function actions() {
+    const model = this;
+    return {
+      edit(name, text) {
+        assert.equal(name, "entryPlacement");
+        model.draft = text;
+        model.failed = false;
+        model.publish();
+      },
+      discard() {
+        model.draft = undefined;
+        model.failed = false;
+        model.publish();
+      },
+      save() {
+        if (model.saving || !model.shell().available || !model.shell().writable) return;
+        if (!model.shell().dirty || model.shell().invalid) return;
+        model.saving = true;
+        model.failed = false;
+        model.publish();
+        Promise.resolve(model.scope.mutate([{ op: "set", path: ["entryPlacement"], value: model.draft }])).then((ok) => {
+          model.saving = false;
+          if (ok) model.draft = undefined;
+          else model.failed = true;
+          model.publish();
+        });
+      },
+    };
+  };
+  FakeSettingsFormModel.prototype.dispose = function dispose() {
+    this.disposed = true;
+    this.unsubscribe();
+    this.store?.listeners.clear();
+  };
+
+  return {
+    form,
+    models,
+    writes,
+    snapshot: () => snapshot,
+    setAccepted,
+    resolveWrite,
+    FakeSettingsFormModel,
+    specs: [],
+    settingsTextField(name) {
+      this.specs.push(name);
+      return { kind: "text", field: name };
+    },
+  };
+}
+
+function createConfigHost(harness, { activePanelId = null } = {}) {
+  const declared = new Set([
+    "main",
+    "sidebar.panellist",
+    "settings.section",
+    "conversation.input.dock",
+    "plugins.bundle.config",
+  ]);
+  const active = [];
+  const cleanups = [];
+  let activePanel = activePanelId;
+  const panelSelections = [];
+  const layout = {
+    panelInfo: { getSnapshot: () => ({ activePanelId: activePanel }) },
+    selectPanel(id) {
+      panelSelections.push(id);
+      activePanel = id;
+    },
+  };
+  const ctx = {
+    get(key) {
+      if (key === "layout") return layout;
+      return undefined;
+    },
+    slots: {
+      inject(key, callback) {
+        assert.ok(declared.has(key), `未知 slot: ${key}`);
+        const stop = callback();
+        return () => {
+          if (typeof stop === "function") stop();
+        };
+      },
+      register(options, component) {
+        assert.ok(declared.has(options.name), `未知 slot: ${options.name}`);
+        const entry = { options, component };
+        active.push(entry);
+        let stopped = false;
+        return () => {
+          if (stopped) return;
+          stopped = true;
+          const index = active.indexOf(entry);
+          if (index >= 0) active.splice(index, 1);
+        };
+      },
+    },
+    configForms: {
+      get(id) {
+        assert.equal(id, "agents-md-presets");
+        return harness.form;
+      },
+    },
+    effect(callback, label) {
+      assert.equal(typeof callback, "function");
+      assert.match(label, /entry placement/);
+      const cleanup = callback();
+      if (typeof cleanup === "function") cleanups.push(cleanup);
+      return cleanup;
+    },
+  };
+  return {
+    ctx,
+    active,
+    layout,
+    panelSelections,
+    setActivePanel(id) {
+      activePanel = id;
+    },
+    names: () => active.map((entry) => entry.options.name).sort(),
+    find(name) {
+      return active.find((entry) => entry.options.name === name);
+    },
+    disposeAll() {
+      while (cleanups.length > 0) cleanups.pop()();
+    },
+  };
+}
+
+function bootConfigClient(harness, hostOptions) {
+  let definition = null;
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(value) {
+          definition = value;
+        },
+      },
+    },
+    console,
+    TextEncoder,
+    fetch: async () => {
+      throw new Error("配置页不应直接请求插件 HTTP 接口");
+    },
+  };
+  vm.runInNewContext(source, sandbox, { filename: "lib/client.js" });
+  const runtime = createHookRuntime();
+  const exported = definition.factory((name) => {
+    if (name === "react") return runtime.react;
+    if (name === "@deepseek-ai/dsh-client-ui-primitives/client") {
+      return {
+        MarkdownText: nativeMarkdown,
+        SegmentedControl: NativeSegmentedControl,
+        SettingsForm: NativeSettingsForm,
+        SettingsFormModel: harness.FakeSettingsFormModel,
+        settingsTextField: (field) => harness.settingsTextField(field),
+      };
+    }
+    throw new Error(`unexpected require: ${name}`);
+  });
+  const host = createConfigHost(harness, hostOptions);
+  exported.apply(host.ctx);
+  return { host, runtime, exported };
+}
+
+function mountConfigPage(booted) {
+  const bundleConfig = booted.host.find("plugins.bundle.config");
+  const element = bundleConfig.component({ view: "page" });
+  const instance = booted.runtime.mount(element.type, element.props);
+  return instance;
+}
+
+test("插件配置页：默认两边显示，原生分段控件注册为插件包的 bundle 配置", async () => {
+  const harness = createPlacementHarness();
+  const booted = bootConfigClient(harness);
+  assert.deepEqual(harness.specs, ["entryPlacement"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(booted.exported.inject)), ["slots", "configForms"]);
+  assert.equal(harness.models.length, 1);
+  assert.equal(harness.models[0].scope, harness.form);
+  assert.deepEqual(booted.host.names(), [
+    "conversation.input.dock",
+    "main",
+    "plugins.bundle.config",
+    "settings.section",
+    "sidebar.panellist",
+  ]);
+  const sidebar = booted.host.find("sidebar.panellist");
+  assert.equal(sidebar.options.id, "agents-md-presets");
+  assert.equal(sidebar.options.order, 3);
+  assert.equal(sidebar.options.label(), "AGENTS.md 预设");
+  assert.equal(typeof sidebar.component, "function");
+  assert.equal(booted.host.find("main").options.key, "agents-md-presets");
+  assert.equal(
+    booted.host.find("plugins.bundle.config").options.key,
+    "@killmemory8/dsh-agents-md-presets",
+  );
+  assert.equal(booted.host.find("plugins.row.config"), undefined, "不应再注册只出现在组件行里的入口");
+
+  const page = mountConfigPage(booted);
+  await settle();
+  const form = page.tree;
+  assert.strictEqual(form.type, NativeSettingsForm);
+  assert.equal(form.props.state.available, true);
+  assert.equal(form.props.state.placement, "both");
+  assert.equal(form.props.labels.unavailable, "当前无法读取插件配置，请刷新后重试。");
+  assert.equal(form.props.labels.readOnly, "当前配置为只读，无法修改。");
+  assert.equal(form.props.labels.saveFailed, "保存失败，请重试。");
+  assert.equal(harness.writes.length, 0, "仅打开配置不写盘");
+  assert.match(textOf(form), /入口展示位置/);
+  assert.match(textOf(form), /选择 AGENTS\.md 预设入口的展示位置/);
+  const control = findNode(form, (item) => item.type === NativeSegmentedControl);
+  assert.ok(control, "应使用 DSH 原生 SegmentedControl，而不是自写按钮组");
+  assert.equal(control.props.id, "agents-md-presets-entry-placement");
+  assert.equal(control.props.label, "入口展示位置");
+  assert.equal(control.props.value, "both");
+  assert.equal(control.props.disabled, false);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(control.props.options.map((item) => [item.value, item.label]))),
+    [
+      ["both", "两边显示"],
+      ["sidebar", "仅侧边栏"],
+      ["settings", "仅设置"],
+    ],
+  );
+  booted.host.disposeAll();
+  assert.deepEqual(booted.host.active, []);
+  assert.equal(harness.models[0].disposed, true);
+});
+
+test("插件配置页：保存仅设置后才隐藏左侧栏入口并离开当前面板，再切回两边显示恢复且不重复注册", async () => {
+  const harness = createPlacementHarness();
+  const booted = bootConfigClient(harness, { activePanelId: "agents-md-presets" });
+  const page = mountConfigPage(booted);
+  await settle();
+
+  let control = findNode(page.tree, (item) => item.type === NativeSegmentedControl);
+  control.props.onChange("settings");
+  await settle();
+  control = findNode(page.tree, (item) => item.type === NativeSegmentedControl);
+  assert.equal(control.props.value, "settings");
+  assert.equal(page.tree.props.state.dirty, true);
+  assert.equal(harness.snapshot().value.entryPlacement, "both", "未保存的编辑只是草稿");
+  assert.ok(booted.host.find("sidebar.panellist"), "草稿尚未落盘，不应提前移除侧栏入口");
+  assert.ok(booted.host.find("main"));
+  assert.ok(booted.host.find("conversation.input.dock"), "会话预设条始终保留");
+  assert.ok(booted.host.find("settings.section"));
+  assert.equal(harness.writes.length, 0, "只改草稿不应写盘");
+  assert.deepEqual(booted.host.panelSelections, [], "草稿尚未生效，不应离开侧栏主面板");
+
+  page.tree.props.onSave();
+  await settle();
+  assert.equal(page.tree.props.state.saving, true);
+  assert.equal(harness.writes.length, 1);
+  assert.equal(
+    findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.disabled,
+    true,
+    "保存中禁用分段控件",
+  );
+  assert.ok(booted.host.find("sidebar.panellist"), "Host 接受前入口保持原样");
+
+  harness.resolveWrite(true);
+  await settle();
+  assert.equal(harness.snapshot().value.entryPlacement, "settings");
+  assert.equal(page.tree.props.state.saving, false);
+  assert.equal(page.tree.props.state.dirty, false);
+  assert.equal(page.tree.props.state.failed, false);
+  assert.equal(findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.value, "settings");
+  assert.ok(booted.host.find("plugins.bundle.config"), "插件详情里的配置入口始终保留");
+  assert.ok(booted.host.find("settings.section"));
+  assert.ok(booted.host.find("conversation.input.dock"), "仅设置不能隐藏原有的会话预设条");
+  assert.equal(booted.host.find("sidebar.panellist"), undefined);
+  assert.equal(booted.host.find("main"), undefined, "主面板必须与左侧入口成对卸载");
+  assert.deepEqual(booted.host.names(), [
+    "conversation.input.dock",
+    "plugins.bundle.config",
+    "settings.section",
+  ]);
+  assert.deepEqual(booted.host.panelSelections, [null], "当前正停在该主面板时，移除入口前先返回原页面");
+
+  // 从仅设置切回两边显示：设置页始终在，不能出现第二份；侧栏和主面板成对恢复。
+  findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.onChange("both");
+  await settle();
+  page.tree.props.onSave();
+  await settle();
+  harness.resolveWrite(true);
+  await settle();
+  assert.equal(harness.snapshot().value.entryPlacement, "both");
+  assert.deepEqual(booted.host.names(), [
+    "conversation.input.dock",
+    "main",
+    "plugins.bundle.config",
+    "settings.section",
+    "sidebar.panellist",
+  ]);
+  assert.equal(booted.host.active.length, 5, "恢复后每一项只注册一次");
+  assert.equal(booted.host.active.filter((item) => item.options.name === "settings.section").length, 1);
+  assert.equal(booted.host.active.filter((item) => item.options.name === "sidebar.panellist").length, 1);
+  assert.equal(findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.value, "both");
+  booted.host.disposeAll();
+  assert.deepEqual(booted.host.active, []);
+  assert.equal(harness.models[0].disposed, true);
+});
+
+test("插件配置页：旧 dock 按仅侧边栏展示；放弃草稿不写盘；保存失败保留草稿；仅侧边栏只隐藏设置页入口", async () => {
+  const harness = createPlacementHarness({ placement: "dock" });
+  const booted = bootConfigClient(harness);
+  assert.deepEqual(booted.host.names(), [
+    "conversation.input.dock",
+    "main",
+    "plugins.bundle.config",
+    "sidebar.panellist",
+  ]);
+  assert.equal(booted.host.find("settings.section"), undefined);
+  const page = mountConfigPage(booted);
+  await settle();
+  assert.equal(findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.value, "sidebar");
+
+  findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.onChange("settings");
+  await settle();
+  assert.ok(booted.host.find("sidebar.panellist"));
+  assert.equal(booted.host.find("settings.section"), undefined, "未保存的草稿不能提前显示设置页");
+  assert.ok(booted.host.find("conversation.input.dock"));
+  page.tree.props.onDiscard();
+  await settle();
+  assert.equal(findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.value, "sidebar");
+  assert.equal(page.tree.props.state.dirty, false);
+  assert.equal(harness.writes.length, 0);
+  assert.ok(booted.host.find("sidebar.panellist"));
+  assert.ok(booted.host.find("conversation.input.dock"));
+
+  findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.onChange("settings");
+  await settle();
+  page.tree.props.onSave();
+  await settle();
+  harness.resolveWrite(false);
+  await settle();
+  assert.equal(page.tree.props.state.failed, true);
+  assert.equal(page.tree.props.state.saving, false);
+  assert.equal(page.tree.props.state.dirty, true);
+  assert.equal(findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.value, "settings");
+  assert.ok(booted.host.find("sidebar.panellist"), "保存失败不能改变入口");
+  assert.equal(booted.host.find("settings.section"), undefined);
+  assert.ok(booted.host.find("conversation.input.dock"));
+  assert.equal(harness.snapshot().value.entryPlacement, "dock", "旧配置未保存前保持原值，但界面按仅侧边栏展示");
+
+  page.tree.props.onSave();
+  await settle();
+  harness.resolveWrite(true);
+  await settle();
+  assert.deepEqual(booted.host.names(), [
+    "conversation.input.dock",
+    "plugins.bundle.config",
+    "settings.section",
+  ]);
+  assert.equal(booted.host.find("sidebar.panellist"), undefined);
+  assert.equal(booted.host.find("main"), undefined);
+  assert.equal(page.tree.props.state.failed, false);
+  booted.host.disposeAll();
+});
+
+test("插件配置页：加载中与只读由原生表单状态处理，外部生效值变化实时同步入口和展示值", async () => {
+  const harness = createPlacementHarness({ status: "loading", writable: false });
+  const booted = bootConfigClient(harness);
+  assert.deepEqual(booted.host.names(), [
+    "conversation.input.dock",
+    "main",
+    "plugins.bundle.config",
+    "settings.section",
+    "sidebar.panellist",
+  ]);
+  const page = mountConfigPage(booted);
+  await settle();
+  assert.equal(page.tree.props.state.available, false);
+  assert.equal(findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.value, "both");
+  assert.equal(findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.disabled, true);
+
+  harness.setAccepted({
+    status: "ready",
+    value: { entryPlacement: "settings", root: "", maxBytes: 65536 },
+    base: { entryPlacement: "settings" },
+    user: { entryPlacement: "settings" },
+    revision: 2,
+    writable: false,
+  });
+  await settle();
+  assert.equal(page.tree.props.state.available, true);
+  assert.equal(page.tree.props.state.writable, false);
+  assert.equal(findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.value, "settings");
+  assert.equal(findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.disabled, true);
+  assert.deepEqual(booted.host.names(), [
+    "conversation.input.dock",
+    "plugins.bundle.config",
+    "settings.section",
+  ]);
+
+  // 外部把配置改成可写 + 两边：无需点击保存，入口和控件自动同步。
+  harness.setAccepted({
+    value: { entryPlacement: "both", root: "", maxBytes: 65536 },
+    writable: true,
+  });
+  await settle();
+  assert.equal(findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.value, "both");
+  assert.equal(findNode(page.tree, (item) => item.type === NativeSegmentedControl).props.disabled, false);
+  assert.deepEqual(booted.host.names(), [
+    "conversation.input.dock",
+    "main",
+    "plugins.bundle.config",
+    "settings.section",
+    "sidebar.panellist",
+  ]);
+  booted.host.disposeAll();
+  assert.deepEqual(booted.host.active, []);
+});
+
+test("设置页预设预览：读取失败显示在预览区域，手动刷新可重试", async () => {
+  const preset = presetFixture({ id: "preset-flaky", name: "随时会坏的文件" });
+  let fail = true;
+  let reads = 0;
+  const mounted = mountSettings((name, body) => {
+    if (name === "state") return { value: stateFixture([preset], null) };
+    if (name === "preset/read") {
+      reads += 1;
+      assert.deepEqual(body, { id: preset.id });
+      if (fail) return { status: 500, body: { ok: false, error: { message: "正文读取失败" } } };
+      return { value: { preset, content: "# 恢复后的正文\n" } };
+    }
+    throw new Error(`unexpected request: ${name}`);
+  });
+  await settle();
+
+  previewButtonOf(mounted.instance.tree, preset.id).props.onClick();
+  await settle();
+  let panel = previewPanelOf(mounted.instance.tree);
+  assert.match(textOf(panel), /无法预览：正文读取失败/);
+  assert.equal(findNode(panel, (item) => item.type === nativeMarkdown), null, "读取失败时不应把空内容交给 Markdown 渲染");
+  assert.equal(reads, 1);
+
+  fail = false;
+  await clickButton(mounted.instance.tree, "刷新");
+  await settle();
+  panel = previewPanelOf(mounted.instance.tree);
+  assert.equal(panel.props["data-preset-markdown-preview"], preset.id);
+  const markdown = findNode(panel, (item) => item.type === nativeMarkdown);
+  assert.ok(markdown, "手动刷新成功应恢复原生渲染，不必先收起再重开");
+  assert.equal(markdown.props.text, "# 恢复后的正文\n");
+  assert.equal(reads, 2);
+  mounted.runtime.unmount(mounted.instance);
+});
+
+test("设置页预设预览：自动刷新同步外部保存，预设被删除时收起预览", async () => {
+  let content = "# 第一版\n";
+  let presets = [presetFixture({
+    id: "preset-live-preview",
+    name: "外部编辑中的预设",
+    bytes: Buffer.byteLength(content),
+    sha1: "a".repeat(40),
+  })];
+  let reads = 0;
+  const mounted = mountSettings((name, body) => {
+    if (name === "state") return { value: stateFixture(presets, null) };
+    if (name === "preset/read") {
+      reads += 1;
+      assert.deepEqual(body, { id: "preset-live-preview" });
+      return { value: { preset: presets[0], content } };
+    }
+    throw new Error(`unexpected request: ${name}`);
+  });
+  await settle();
+  previewButtonOf(mounted.instance.tree, "preset-live-preview").props.onClick();
+  await settle();
+  let markdown = findNode(previewPanelOf(mounted.instance.tree), (item) => item.type === nativeMarkdown);
+  assert.equal(markdown.props.text, "# 第一版\n");
+  assert.equal(reads, 1);
+
+  // 页面可见时的普通轮询：清单元数据没变就只跑 state，不重读整份正文。
+  mounted.clock.now += 5000;
+  for (const timer of mounted.timers.values()) timer.fn();
+  await settle();
+  assert.equal(mounted.requests.filter((item) => item.name === "state").length, 2);
+  assert.equal(reads, 1, "元数据未变化时不应重读已展开的预览正文");
+
+  content = "# 第二版\n\n外部编辑器保存后的新内容。\n";
+  presets = [{
+    ...presets[0],
+    bytes: Buffer.byteLength(content),
+    sha1: "b".repeat(40),
+    updatedAt: "2026-12-23T15:00:00.000Z",
+  }];
+  mounted.clock.now += 6000;
+  for (const timer of mounted.timers.values()) timer.fn();
+  await settle();
+  assert.equal(reads, 2, "轮询发现预设清单变化后应重读已展开的预览");
+  assert.equal(previewButtonOf(mounted.instance.tree, "preset-live-preview").props["aria-expanded"], true);
+  markdown = findNode(previewPanelOf(mounted.instance.tree), (item) => item.type === nativeMarkdown);
+  assert.equal(markdown.props.text, content);
+
+  presets = [];
+  mounted.clock.now += 6000;
+  for (const timer of mounted.timers.values()) timer.fn();
+  await settle();
+  assert.equal(previewPanelOf(mounted.instance.tree), null, "预设被删除后预览区域应一起收起");
+  assert.equal(reads, 2, "预设已不在清单里就不必再读取它的正文");
+  mounted.runtime.unmount(mounted.instance);
+});
+
+test("设置页预设预览：快速切换时丢弃晚到的旧响应", async () => {
+  const presets = [
+    presetFixture({ id: "preset-slow-a", name: "慢甲" }),
+    presetFixture({ id: "preset-fast-b", name: "快乙" }),
+  ];
+  const pending = new Map();
+  const mounted = mountSettings((name, body) => {
+    if (name === "state") return { value: stateFixture(presets, null) };
+    if (name === "preset/read") {
+      return new Promise((resolve) => {
+        const queue = pending.get(body.id) ?? [];
+        pending.set(body.id, queue);
+        queue.push(() => resolve({ value: { preset: presets.find((item) => item.id === body.id), content: `# ${body.id}\n` } }));
+      });
+    }
+    throw new Error(`unexpected request: ${name}`);
+  });
+  await settle();
+
+  previewButtonOf(mounted.instance.tree, "preset-slow-a").props.onClick();
+  await settle();
+  assert.match(textOf(previewPanelOf(mounted.instance.tree)), /正在读取预设正文…/);
+  previewButtonOf(mounted.instance.tree, "preset-fast-b").props.onClick();
+  await settle();
+  pending.get("preset-fast-b")[0]();
+  await settle();
+  let markdown = findNode(previewPanelOf(mounted.instance.tree), (item) => item.type === nativeMarkdown);
+  assert.equal(markdown.props.text, "# preset-fast-b\n");
+
+  // A 的响应晚到：当前打开的是 B，A 的旧响应不得顶掉 B。
+  pending.get("preset-slow-a")[0]();
+  await settle();
+  let panel = previewPanelOf(mounted.instance.tree);
+  assert.equal(panel.props["data-preset-markdown-preview"], "preset-fast-b");
+  assert.equal(findNode(panel, (item) => item.type === nativeMarkdown).props.text, "# preset-fast-b\n");
+
+  // 关闭 B，再打开 A 发起一个新请求，随后在它返回前收起预览；晚到的响应不能重新打开。
+  previewButtonOf(mounted.instance.tree, "preset-fast-b").props.onClick();
+  await settle();
+  assert.equal(previewPanelOf(mounted.instance.tree), null);
+  previewButtonOf(mounted.instance.tree, "preset-slow-a").props.onClick();
+  await settle();
+  assert.match(textOf(previewPanelOf(mounted.instance.tree)), /正在读取预设正文…/);
+  const late = pending.get("preset-slow-a");
+  assert.equal(late.length, 2);
+  previewButtonOf(mounted.instance.tree, "preset-slow-a").props.onClick();
+  await settle();
+  late[1]();
+  await settle();
+  assert.equal(previewPanelOf(mounted.instance.tree), null, "已收起后晚到的响应不能重新打开预览");
+  mounted.runtime.unmount(mounted.instance);
 });
