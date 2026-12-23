@@ -185,6 +185,31 @@ test("apply 用 sessionId 定位工作区，重复应用为 unchanged", async ()
   assert.equal(await readTarget(), "# alpha\n");
 });
 
+test("apply 同内容不同预设：正文 unchanged，但生效归属切到新预设", async () => {
+  const content = "# 同文不同名\n";
+  const createdA = await call("preset/create", { name: "同文甲", content });
+  const createdB = await call("preset/create", { name: "同文乙", content });
+  const first = createdA.json.value.preset.id;
+  const second = createdB.json.value.preset.id;
+
+  const applied = await call("apply", { presetId: first, sessionId: "sess-1" });
+  assert.equal(applied.json.value.unchanged, false);
+  assert.equal(applied.json.value.current.presetId, first);
+
+  const switched = await call("apply", { presetId: second, sessionId: "sess-1" });
+  assert.equal(switched.status, 200);
+  assert.equal(switched.json.value.unchanged, true, "正文未重写，由宿主如实标记");
+  assert.equal(switched.json.value.preset.name, "同文乙");
+  assert.equal(switched.json.value.current.presetId, second);
+  assert.equal(switched.json.value.current.name, "同文乙");
+  assert.equal(switched.json.value.current.source, "preset");
+  assert.equal(await readTarget(), content);
+
+  const listed = await call("state", { sessionId: "sess-1" });
+  assert.equal(listed.json.value.current.presetId, second);
+  assert.equal(listed.json.value.current.name, "同文乙");
+});
+
 test("state 带工作区时返回 current（没有文件时 exists=false）", async () => {
   await fs.rm(path.join(workspace, "AGENTS.md"), { force: true });
   const { json } = await call("state", { sessionId: "sess-1" });

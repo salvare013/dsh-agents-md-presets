@@ -323,7 +323,8 @@ test("同内容两个预设：归属跟随最后应用的预设", async () => {
   assert.equal(neutral.current.presetId, a.id);
   assert.notEqual(before.current.presetId, undefined);
 
-  await instance.applyPreset({ workspacePath: ws, presetId: b.id });
+  const switched = await instance.applyPreset({ workspacePath: ws, presetId: b.id });
+  assert.equal(switched.unchanged, true, "内容相同时 API 标记无需重写");
   const after = await instance.currentState(ws);
   assert.equal(after.current.source, "preset");
   assert.equal(after.current.presetId, b.id, "内容相同时应归属 state 里最后应用的预设");

@@ -771,3 +771,168 @@ test("保存前预检漏掉同名、创建返回 409：重读清单并弹确认�
   assert.equal(noticeProps(instance.tree).notice, "已覆盖全局预设「并发新增」");
   runtime.unmount(instance);
 });
+
+function sameContentPresets() {
+  const content = "# 共用的规则正文\n";
+  const shared = {
+    bytes: Buffer.byteLength(content),
+    sha1: "c".repeat(40),
+  };
+  const alpha = presetFixture({
+    id: "preset-alpha",
+    name: "方案甲",
+    description: "甲的说明",
+    file: "preset-alpha.md",
+    ...shared,
+  });
+  const beta = presetFixture({
+    id: "preset-beta",
+    name: "方案乙",
+    description: "乙的说明",
+    file: "preset-beta.md",
+    ...shared,
+  });
+  const current = {
+    exists: true,
+    bytes: shared.bytes,
+    source: "preset",
+    name: alpha.name,
+    presetId: alpha.id,
+    description: alpha.description,
+    sha1: shared.sha1,
+  };
+  return { alpha, beta, current };
+}
+
+test("同内容不同预设：不弹确认，直接切换生效归属并提示已切换", async () => {
+  const { alpha, beta, current } = sameContentPresets();
+  const applies = [];
+  let liveCurrent = { ...current };
+  const { instance, runtime } = mountDock((name, body) => {
+    if (name === "state") return { value: stateFixture([alpha, beta], { ...liveCurrent }) };
+    if (name === "apply") {
+      applies.push(body);
+      liveCurrent = {
+        ...liveCurrent,
+        presetId: beta.id,
+        name: beta.name,
+        description: beta.description,
+      };
+      return { value: { unchanged: true, preset: { ...beta }, current: { ...liveCurrent } } };
+    }
+    throw new Error(`unexpected request: ${name}`);
+  });
+  await settle();
+  const select = findNode(instance.tree, (item) => item.type === "select");
+  select.props.onChange({ target: { value: beta.id } });
+  await settle();
+  await clickButton(instance.tree, "应用");
+
+  assert.deepEqual(applies, [{ presetId: beta.id, sessionId: "session-1" }]);
+  assert.equal(findDialog(instance.tree), null);
+  assert.equal(liveCurrent.presetId, beta.id);
+  assert.equal(noticeProps(instance.tree).notice, "已切换到「方案乙」预设");
+  assert.equal(noticeProps(instance.tree).error, "");
+  runtime.unmount(instance);
+});
+
+test("不同内容不同预设：不弹确认，直接替换并提示已切换", async () => {
+  const { alpha, beta, current } = sameContentPresets();
+  const different = { ...beta, bytes: 128, sha1: "d".repeat(40) };
+  const applies = [];
+  let liveCurrent = { ...current };
+  const { instance, runtime } = mountDock((name, body) => {
+    if (name === "state") return { value: stateFixture([alpha, different], { ...liveCurrent }) };
+    if (name === "apply") {
+      applies.push(body);
+      liveCurrent = {
+        ...liveCurrent,
+        presetId: different.id,
+        name: different.name,
+        description: different.description,
+        sha1: different.sha1,
+        bytes: different.bytes,
+      };
+      return { value: { unchanged: false, preset: { ...different }, current: { ...liveCurrent } } };
+    }
+    throw new Error(`unexpected request: ${name}`);
+  });
+  await settle();
+  const select = findNode(instance.tree, (item) => item.type === "select");
+  select.props.onChange({ target: { value: beta.id } });
+  await settle();
+  await clickButton(instance.tree, "应用");
+
+  assert.deepEqual(applies, [{ presetId: beta.id, sessionId: "session-1" }]);
+  assert.equal(findDialog(instance.tree), null);
+  assert.equal(liveCurrent.sha1, different.sha1);
+  assert.equal(noticeProps(instance.tree).error, "");
+  assert.equal(noticeProps(instance.tree).notice, "已切换到「方案乙」预设");
+  runtime.unmount(instance);
+});
+
+test("工作区内容已被修改：仍先确认覆盖，确认后才替换并提示已切换", async () => {
+  const { alpha, beta } = sameContentPresets();
+  const custom = {
+    exists: true,
+    bytes: 90,
+    source: "custom",
+    name: "方案甲（会话内修改）",
+    presetId: null,
+    description: alpha.description,
+    sha1: "e".repeat(40),
+  };
+  const applies = [];
+  let liveCurrent = { ...custom };
+  const { instance, runtime } = mountDock((name, body) => {
+    if (name === "state") return { value: stateFixture([alpha, beta], { ...liveCurrent }) };
+    if (name === "apply") {
+      applies.push(body);
+      liveCurrent = { ...liveCurrent, source: "preset", name: beta.name, presetId: beta.id };
+      return { value: { unchanged: false, preset: { ...beta }, current: { ...liveCurrent } } };
+    }
+    throw new Error(`unexpected request: ${name}`);
+  });
+  await settle();
+  const select = findNode(instance.tree, (item) => item.type === "select");
+  select.props.onChange({ target: { value: beta.id } });
+  await settle();
+  await clickButton(instance.tree, "应用");
+
+  assert.equal(applies.length, 0, "确认覆盖前不得替换");
+  const dialog = findDialog(instance.tree);
+  assert.ok(dialog);
+  assert.match(textOf(dialog), /覆盖工作区 AGENTS\.md 为「方案乙」？/);
+  await clickButton(dialog, "确认覆盖");
+
+  assert.deepEqual(applies, [{ presetId: beta.id, sessionId: "session-1" }]);
+  assert.equal(findDialog(instance.tree), null);
+  assert.equal(noticeProps(instance.tree).notice, "已切换到「方案乙」预设");
+  assert.equal(noticeProps(instance.tree).error, "");
+  runtime.unmount(instance);
+});
+
+test("同一生效预设重复应用：不弹确认，保持原来的无需重复写入提示", async () => {
+  const { alpha, beta, current } = sameContentPresets();
+  const liveCurrent = { ...current, presetId: beta.id, name: beta.name, description: beta.description };
+  const applies = [];
+  const { instance, runtime } = mountDock((name, body) => {
+    if (name === "state") return { value: stateFixture([alpha, beta], { ...liveCurrent }) };
+    if (name === "apply") {
+      applies.push(body);
+      return { value: { unchanged: true, preset: { ...beta }, current: { ...liveCurrent } } };
+    }
+    throw new Error(`unexpected request: ${name}`);
+  });
+  await settle();
+  const select = findNode(instance.tree, (item) => item.type === "select");
+  assert.equal(select.props.value, beta.id);
+  await clickButton(instance.tree, "应用");
+
+  assert.equal(applies.length, 1);
+  assert.deepEqual(applies[0], { presetId: beta.id, sessionId: "session-1" });
+  assert.equal(findDialog(instance.tree), null);
+  assert.equal(noticeProps(instance.tree).error, "");
+  assert.equal(noticeProps(instance.tree).notice, "文件已经是这个预设的内容，无需重复写入");
+  runtime.unmount(instance);
+});
