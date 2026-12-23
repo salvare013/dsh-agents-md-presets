@@ -63,14 +63,14 @@ dsh plugin --profile <name> add @killmemory8/dsh-agents-md-presets
 dsh plugin --profile <name> add https://github.com/salvare013/dsh-agents-md-presets.git
 
 # 锁到某个版本
-dsh plugin --profile <name> add "github:salvare013/dsh-agents-md-presets#v1.0.5"
+dsh plugin --profile <name> add "github:salvare013/dsh-agents-md-presets#v1.1.0"
 ```
 
 `--profile` 必填。自建 profile 没有 web 载体时，先从内置 web 配置派生：
 
 ```powershell
 dsh --profile myweb --from-default-profile web --dump-config
-dsh plugin --profile myweb add "github:salvare013/dsh-agents-md-presets#v1.0.5"
+dsh plugin --profile myweb add "github:salvare013/dsh-agents-md-presets#v1.1.0"
 dsh --profile myweb --port 39123 --no-open
 ```
 
