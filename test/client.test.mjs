@@ -394,7 +394,7 @@ test("设置页保存预设正文后无需点刷新：回焦与可见轮询自�
 });
 
 test("会话预设条在未展开预览面板时也常驻自动刷新，不再只在 panel 打开时监听", () => {
-  assert.match(source, /useAutoRefresh\(loadState, Boolean\(sessionId\)\)/);
+  assert.match(source, /useAutoRefresh\(loadState, Boolean\(sessionId\), resumeFromEditor\)/);
   assert.doesNotMatch(source, /if \(!sessionId \|\| !panel\) return undefined/);
 });
 
@@ -1181,6 +1181,38 @@ function previewPanelOf(tree) {
   return findNode(tree, (item) => item.props?.["data-preset-markdown-preview"] !== undefined);
 }
 
+test("设置页预设列表：提供打开 GitHub 仓库与 GitHub Issues 的外部链接", async () => {
+  const mounted = mountSettings((name) => {
+    assert.equal(name, "state");
+    return { value: stateFixture([presetFixture()], null) };
+  });
+  await settle();
+
+  const repository = findNode(mounted.instance.tree, (item) => item.props?.["data-plugin-link"] === "repository");
+  const feedback = findNode(mounted.instance.tree, (item) => item.props?.["data-plugin-link"] === "feedback");
+  assert.ok(repository, "预设列表页应有 GitHub 仓库链接");
+  assert.ok(feedback, "预设列表页应有问题反馈按钮");
+  assert.equal(repository.type, "a");
+  assert.equal(repository.props.href, "https://github.com/salvare013/dsh-agents-md-presets");
+  assert.equal(textOf(repository.children).trim(), "GitHub");
+  assert.match(repository.props.title, /GitHub/);
+  assert.equal(feedback.type, "a");
+  assert.equal(feedback.props.href, "https://github.com/salvare013/dsh-agents-md-presets/issues");
+  assert.equal(textOf(feedback.children).trim(), "问题反馈");
+  assert.match(feedback.props.title, /Issues/);
+  for (const link of [repository, feedback]) {
+    assert.equal(link.props.target, "_blank", "链接应在新标签页打开，不能把 DSH 页面导航走");
+    assert.equal(link.props.rel, "noopener noreferrer");
+    const icon = link.children[0];
+    assert.equal(typeof icon.type, "function", "链接应带内联矢量图标");
+    const svg = icon.type(icon.props);
+    assert.equal(svg.type, "svg");
+    assert.equal(svg.props["aria-hidden"], "true");
+    assert.equal(link.props.onClick, undefined, "使用原生锚点交由浏览器与桌面宿主打开外部链接");
+  }
+  mounted.runtime.unmount(mounted.instance);
+});
+
 test("设置页预设预览：按钮按需读取正文，用 DSH 原生 Markdown 渲染，收起不发请求", async () => {
   const presets = [
     presetFixture({ id: "preset-a", name: "方案甲", file: "preset-a.md" }),
@@ -1927,4 +1959,172 @@ test("设置页预设预览：快速切换时丢弃晚到的旧响应", async ()
   await settle();
   assert.equal(previewPanelOf(mounted.instance.tree), null, "已收起后晚到的响应不能重新打开预览");
   mounted.runtime.unmount(mounted.instance);
+});
+
+// ------------------------------------------------------------------ 会话条底部提示的适时清除
+
+function dockCurrentFixture() {
+  return {
+    exists: true,
+    bytes: 12,
+    source: "preset",
+    name: "Code Review",
+    presetId: "preset-review",
+    description: "原有说明",
+    sha1: "a".repeat(40),
+  };
+}
+
+function previewTimers(timers) {
+  return [...timers.values()].filter((timer) => timer.ms === 200);
+}
+
+test("会话预设条：右侧栏收起后清掉已打开预览提示，仍在展开时不误清", async () => {
+  let expanded = true;
+  let openCalls = 0;
+  const ctx = {
+    get(service) {
+      assert.equal(service, "sidebarRight");
+      return {
+        openResource() {
+          openCalls += 1;
+          expanded = true;
+        },
+        isExpanded() {
+          return expanded;
+        },
+      };
+    },
+  };
+  const { instance, runtime, timers } = mountDock(
+    (name) => {
+      assert.equal(name, "state");
+      return { value: stateFixture([presetFixture()], dockCurrentFixture()) };
+    },
+    { ctx },
+  );
+  await settle();
+  await clickButton(instance.tree, (text) => text.includes("预览 / 编辑"));
+  await clickButton(instance.tree, "在侧栏预览");
+  assert.equal(openCalls, 1);
+  assert.equal(noticeProps(instance.tree).notice, "已在右侧栏打开内置预览");
+  assert.equal(noticeProps(instance.tree).error, "");
+  let polls = previewTimers(timers);
+  assert.equal(polls.length, 1, "只有预览提示还在时才轮询右侧栏是否收起");
+
+  for (const timer of polls) timer.fn();
+  await settle();
+  assert.equal(noticeProps(instance.tree).notice, "已在右侧栏打开内置预览", "侧栏还展开时提示应保留");
+
+  expanded = false;
+  for (const timer of polls) timer.fn();
+  await settle();
+  assert.equal(noticeProps(instance.tree).notice, "", "用户收起右侧栏后过期提示应消失");
+  assert.equal(noticeProps(instance.tree).error, "");
+  polls = previewTimers(timers);
+  assert.equal(polls.length, 0, "提示清掉后不再轮询");
+  runtime.unmount(instance);
+});
+
+test("会话预设条：从外部编辑器切回 DSH 后立即重读，并显示已重新读取", async () => {
+  let stateCalls = 0;
+  const { instance, runtime, windowEvents, documentEvents } = mountDock((name) => {
+    if (name === "state") {
+      stateCalls += 1;
+      return { value: stateFixture([presetFixture()], dockCurrentFixture()) };
+    }
+    if (name === "workspace/open") return { value: { openedWith: "vscode" } };
+    throw new Error(`unexpected request: ${name}`);
+  });
+  await settle();
+  await clickButton(instance.tree, (text) => text.includes("预览 / 编辑"));
+  await clickButton(instance.tree, "编辑");
+  assert.match(noticeProps(instance.tree).notice, /^已用 VS Code 打开工作区的 AGENTS\.md/);
+  const beforeReturn = stateCalls;
+
+  windowEvents.emit("focus");
+  await settle();
+  assert.equal(stateCalls, beforeReturn + 1, "切回 DSH 应立刻重读工作区状态");
+  assert.equal(noticeProps(instance.tree).notice, "已重新读取工作区的 AGENTS.md");
+  assert.equal(noticeProps(instance.tree).error, "");
+
+  // 同一次切窗通常伴随 focus + visibilitychange；只重读一次，且不会把回焦继续当作“刚从编辑器回来”。
+  documentEvents.emit("visibilitychange");
+  await settle();
+  assert.equal(stateCalls, beforeReturn + 1);
+  runtime.unmount(instance);
+});
+
+test("会话预设条：点收起清除成功与错误提示，并作废尚未返回的打开结果", async () => {
+  let expanded = true;
+  let openResolve;
+  const ctx = {
+    get() {
+      return {
+        openResource() {},
+        isExpanded() {
+          return expanded;
+        },
+      };
+    },
+  };
+  const { instance, runtime, timers } = mountDock(
+    (name) => {
+      if (name === "state") {
+        return { value: stateFixture([presetFixture()], dockCurrentFixture()) };
+      }
+      if (name === "workspace/open") {
+        return new Promise((resolve) => {
+          openResolve = () => resolve({ value: { openedWith: "vscode" } });
+        });
+      }
+      throw new Error(`unexpected request: ${name}`);
+    },
+    { ctx },
+  );
+  await settle();
+
+  // 成功提示：预览刚打开，右侧栏随即被收起。
+  await clickButton(instance.tree, (text) => text.includes("预览 / 编辑"));
+  await clickButton(instance.tree, "在侧栏预览");
+  assert.equal(noticeProps(instance.tree).notice, "已在右侧栏打开内置预览");
+  await clickButton(instance.tree, (text) => text.includes(" · 收起"));
+  assert.equal(noticeProps(instance.tree).notice, "", "点收起应清掉成功提示");
+  assert.equal(noticeProps(instance.tree).error, "");
+  assert.equal(previewTimers(timers).length, 0, "收起后不应再为提示保留轮询");
+
+  // 错误提示：工作区路径不合法时打开预览会报错，收起同样要清掉。
+  const invalidState = stateFixture([presetFixture()], dockCurrentFixture());
+  invalidState.workspace = { path: "relative" };
+  const second = mountDock(
+    (name) => {
+      if (name === "state") return { value: invalidState };
+      if (name === "workspace/open") {
+        return new Promise((resolve) => {
+          openResolve = () => resolve({ value: { openedWith: "vscode" } });
+        });
+      }
+      throw new Error(`unexpected request: ${name}`);
+    },
+    { ctx },
+  );
+  await settle();
+  await clickButton(second.instance.tree, (text) => text.includes("预览 / 编辑"));
+  await clickButton(second.instance.tree, "在侧栏预览");
+  assert.match(noticeProps(second.instance.tree).error, /还没有读到当前工作区的绝对路径/);
+  await clickButton(second.instance.tree, (text) => text.includes(" · 收起"));
+  assert.equal(noticeProps(second.instance.tree).error, "", "点收起也应清掉错误提示");
+  assert.equal(noticeProps(second.instance.tree).notice, "");
+
+  // 在途任务：编辑器仍在启动时点收起，晚到的成功响应不得把提示重新弹出。
+  await clickButton(second.instance.tree, (text) => text.includes("预览 / 编辑"));
+  await clickButton(second.instance.tree, "编辑");
+  assert.equal(noticeProps(second.instance.tree).notice, "");
+  await clickButton(second.instance.tree, (text) => text.includes(" · 收起"));
+  openResolve();
+  await settle();
+  assert.equal(noticeProps(second.instance.tree).notice, "", "已收起时晚到的打开结果不应恢复提示");
+  assert.equal(noticeProps(second.instance.tree).error, "");
+  runtime.unmount(instance);
+  second.runtime.unmount(second.instance);
 });

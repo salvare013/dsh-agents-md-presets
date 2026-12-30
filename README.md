@@ -21,7 +21,7 @@
 ## 功能
 
 - **左侧主导航 → AGENTS.md 预设**（入口保留在侧边栏时可见）：点击左侧导航里的 AGENTS.md 预设图标，在独立主面板里管理预设。与设置页共用同一份全局预设和管理能力；离开该面板后，侧栏图标收起时宿主自动回到原来的页面。
-- **设置 → AGENTS.md 预设**（入口保留在设置时显示）：新建、重命名、删除预设。正文用本机编辑器打开修改，保存后自动重新读取。每张预设卡片上的「预览 / 收起预览」在卡片内直接渲染只读的 Markdown 正文，使用 DSH 原生渲染（代码块复制与自动换行、脚注等随原生能力生效），不写工作区，也不修改预设。
+- **设置 → AGENTS.md 预设**（入口保留在设置时显示）：新建、重命名、删除预设。正文用本机编辑器打开修改，保存后自动重新读取。每张预设卡片上的「预览 / 收起预览」在卡片内直接渲染只读的 Markdown 正文，使用 DSH 原生渲染（代码块复制与自动换行、脚注等随原生能力生效），不写工作区，也不修改预设。列表页顶部提供带图标的「GitHub」与「问题反馈」入口，分别在新标签页打开插件仓库和仓库的 GitHub Issues 页面，不会导航离开 DSH。
 - **会话输入框上方**：原有的会话预设条始终保留。选一个预设点「应用」，写进该会话工作区的 `AGENTS.md`（没有这个文件就创建）。
 - **「当前：…」**：查看当前生效的内容来源与大小，在右侧栏预览正文，或用编辑器打开；也能把工作区当前内容存成全局预设。侧栏预览按 DSH 的资源地址规则，把当前会话与工作区的绝对路径交给原生 Markdown 预览，适配 DSH 0.4.0 起 Workspace Files 的绝对路径要求；读不到工作区绝对路径时提示稍后重试，不会打开空地址或相对地址。
 - **插件管理 → AGENTS.md 预设**：在插件详情页的「包含的组件」上方直接内联「入口展示位置」，无需点进组件。用宿主原生分段选择器提供「两边显示（默认）」「仅侧边栏」「仅设置」，控制左侧主导航图标与设置页入口：默认两边都显示；「仅侧边栏」只保留左侧主导航入口与原有会话预设条；「仅设置」只保留设置页入口与原有会话预设条。保存后立即切换，并把所选值 `entryPlacement`（`both` / `sidebar` / `settings`）持久化到 profile 的 `cordis.patch.yml`，重启后保持。宿主配置只读时禁用调整与保存。
@@ -63,14 +63,14 @@ dsh plugin --profile <name> add @killmemory8/dsh-agents-md-presets
 dsh plugin --profile <name> add https://github.com/salvare013/dsh-agents-md-presets.git
 
 # 锁到某个版本
-dsh plugin --profile <name> add "github:salvare013/dsh-agents-md-presets#v1.1.1"
+dsh plugin --profile <name> add "github:salvare013/dsh-agents-md-presets#v1.2.0"
 ```
 
 `--profile` 必填。自建 profile 没有 web 载体时，先从内置 web 配置派生：
 
 ```powershell
 dsh --profile myweb --from-default-profile web --dump-config
-dsh plugin --profile myweb add "github:salvare013/dsh-agents-md-presets#v1.1.1"
+dsh plugin --profile myweb add "github:salvare013/dsh-agents-md-presets#v1.2.0"
 dsh --profile myweb --port 39123 --no-open
 ```
 
