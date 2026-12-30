@@ -398,6 +398,135 @@ test("会话预设条在未展开预览面板时也常驻自动刷新，不再�
   assert.doesNotMatch(source, /if \(!sessionId \|\| !panel\) return undefined/);
 });
 
+test("侧栏预览：原生资源地址带工作区的绝对路径，并遵循宿主的路径段编码", async () => {
+  const current = {
+    exists: true,
+    bytes: 12,
+    source: "preset",
+    name: "Code Review",
+    presetId: "preset-review",
+    description: "原有说明",
+    sha1: "a".repeat(40),
+  };
+  const cases = [
+    {
+      label: "Windows 工作区",
+      workspacePath: "D:\\work",
+      expected: "dsh-resource://file/session/session-1/D:/work/AGENTS.md",
+    },
+    {
+      label: "Windows 工作区末尾反斜杠",
+      workspacePath: "D:\\work\\",
+      expected: "dsh-resource://file/session/session-1/D:/work/AGENTS.md",
+    },
+    {
+      label: "Windows 盘符根目录",
+      workspacePath: "D:\\",
+      expected: "dsh-resource://file/session/session-1/D:/AGENTS.md",
+    },
+    {
+      label: "空格、中文、井号和百分号",
+      workspacePath: "C:\\项目 目录\\#100%\\预设",
+      expected:
+        "dsh-resource://file/session/session-1/C:/%E9%A1%B9%E7%9B%AE%20%E7%9B%AE%E5%BD%95/%23100%25/%E9%A2%84%E8%AE%BE/AGENTS.md",
+    },
+    {
+      label: "POSIX 工作区",
+      workspacePath: "/home/ian/notes",
+      expected: "dsh-resource://file/session/session-1//home/ian/notes/AGENTS.md",
+    },
+    {
+      label: "POSIX 根目录",
+      workspacePath: "/",
+      expected: "dsh-resource://file/session/session-1//AGENTS.md",
+    },
+    {
+      label: "UNC 网络共享",
+      workspacePath: "\\\\server\\share\\team",
+      expected: "dsh-resource://file/session/session-1///server/share/team/AGENTS.md",
+    },
+  ];
+  for (const item of cases) {
+    const opened = [];
+    const ctx = {
+      get(service) {
+        assert.equal(service, "sidebarRight");
+        return {
+          openResource(address) {
+            opened.push(address);
+          },
+        };
+      },
+    };
+    const { instance, runtime } = mountDock(
+      (name) => {
+        assert.equal(name, "state");
+        const state = stateFixture([presetFixture()], { ...current });
+        state.workspace.path = item.workspacePath;
+        return { value: state };
+      },
+      { ctx, sessionId: "会话 1:alpha" },
+    );
+    await settle();
+    await clickButton(instance.tree, (text) => text.includes("预览 / 编辑"));
+    await clickButton(instance.tree, "在侧栏预览");
+
+    const encodedSession = "%E4%BC%9A%E8%AF%9D%201:alpha";
+    assert.deepEqual(
+      opened,
+      [item.expected.replace("/session/session-1/", `/session/${encodedSession}/`)],
+      item.label,
+    );
+    assert.equal(noticeProps(instance.tree).notice, "已在右侧栏打开内置预览", item.label);
+    assert.equal(noticeProps(instance.tree).error, "", item.label);
+    runtime.unmount(instance);
+  }
+});
+
+test("侧栏预览：工作区路径缺失或不是绝对路径时不打开预览并提示重试", async () => {
+  const current = {
+    exists: true,
+    bytes: 12,
+    source: "preset",
+    name: "Code Review",
+    presetId: "preset-review",
+    description: "原有说明",
+    sha1: "a".repeat(40),
+  };
+  for (const workspace of [undefined, { path: "" }, { path: "relative\\work" }, { path: "C:relative" }]) {
+    let calls = 0;
+    const ctx = {
+      get() {
+        return {
+          openResource() {
+            calls += 1;
+          },
+        };
+      },
+    };
+    const { instance, runtime } = mountDock(
+      (name) => {
+        assert.equal(name, "state");
+        const state = stateFixture([presetFixture()], { ...current });
+        state.workspace = workspace;
+        return { value: state };
+      },
+      { ctx },
+    );
+    await settle();
+    await clickButton(instance.tree, (text) => text.includes("预览 / 编辑"));
+    await clickButton(instance.tree, "在侧栏预览");
+
+    assert.equal(calls, 0, `不应把非绝对路径交给预览：${JSON.stringify(workspace)}`);
+    assert.equal(noticeProps(instance.tree).notice, "");
+    assert.equal(
+      noticeProps(instance.tree).error,
+      "右侧栏预览不可用：还没有读到当前工作区的绝对路径，请稍后重试。",
+    );
+    runtime.unmount(instance);
+  }
+});
+
 // ------------------------------------------------------------------ 存为全局预设：同名覆盖确认
 
 const API_PREFIX = "/api/dsh-agents-md-presets/";
@@ -441,7 +570,7 @@ function noticeProps(tree) {
  * 挂载真实 SessionPresetBar 组件，用假 fetch 记录每个请求。
  * handler(name, body) 返回 { value }，或用 { status, body } 返回业务错误包络。
  */
-function mountDock(handler) {
+function mountDock(handler, options = {}) {
   let definition = null;
   const windowEvents = createEvents();
   const documentEvents = createEvents();
@@ -513,10 +642,11 @@ function mountDock(handler) {
         return () => {};
       },
     },
+    ...(options.ctx ?? {}),
   });
   const dock = registrations.find((item) => item.options.name === "conversation.input.dock");
   assert.ok(dock, "应注册会话预设条");
-  const element = dock.component({ sessionId: "session-1", ctx: {} });
+  const element = dock.component({ sessionId: options.sessionId ?? "session-1" });
   const instance = runtime.mount(element.type, element.props);
   return { instance, runtime, windowEvents, documentEvents, timers, requests };
 }
